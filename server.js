@@ -446,6 +446,136 @@ async function serveStatic(req, res, path) {
   }
 }
 
+// ===== Rota Visual TypeSafe (multipart/form-data: image + questions JSON) =====
+async function handleTypesafeVisual(req, res) {
+  const cfg = providerConfig("typesafe");
+  if (!cfg) return sendJson(res, 500, { error: "Provider typesafe não configurado" });
+
+  const apiKey = cfg.envKey ? process.env[cfg.envKey] : null;
+  if (!apiKey) return sendJson(res, 400, { error: "Chave " + cfg.envKey + " não configurada" });
+
+  try {
+    const contentType = req.headers["content-type"] || "";
+    const boundaryMatch = contentType.match(/boundary=([^;]+)/);
+    if (!boundaryMatch) return sendJson(res, 400, { error: "Content-Type deve ser multipart/form-data com boundary" });
+    const boundary = boundaryMatch[1];
+
+    const bodyBuffer = await readBody(req, 50 * 1024 * 1024);
+    const body = bodyBuffer.toString("binary");
+
+    const parts = body.split("--" + boundary).map(p => p.trim()).filter(Boolean);
+
+    let imageBuffer = null;
+    let questionsJson = null;
+
+    for (const part of parts) {
+      if (part.startsWith("--")) continue;
+      const headerEnd = part.indexOf("\r\n\r\n");
+      if (headerEnd === -1) continue;
+      const headers = part.slice(0, headerEnd);
+      const content = part.slice(headerEnd + 4).replace(/\r\n$/, "");
+
+      if (headers.includes('name="image"')) {
+        const buf = Buffer.from(content, "binary");
+        imageBuffer = buf;
+      } else if (headers.includes('name="questions"')) {
+        try {
+          questionsJson = JSON.parse(content);
+        } catch {
+          return sendJson(res, 400, { error: "Campo 'questions' deve ser JSON válido" });
+        }
+      }
+    }
+
+    if (!imageBuffer) return sendJson(res, 400, { error: "Campo 'image' (arquivo) obrigatório" });
+    if (!questionsJson) return sendJson(res, 400, { error: "Campo 'questions' (JSON) obrigatório" });
+
+    const validTypes = ["choice", "noul", "box", "score"];
+    for (const [qid, q] of Object.entries(questionsJson)) {
+      if (!q.type || !validTypes.includes(q.type)) {
+        return sendJson(res, 400, { error: "Pergunta '" + qid + "': type inválido (use choice|noul|box|score)" });
+      }
+      if (!q.instructions) {
+        return sendJson(res, 400, { error: "Pergunta '" + qid + "': instructions obrigatório" });
+      }
+      if (q.type === "choice" && !q.criteria) {
+        return sendJson(res, 400, { error: "Pergunta '" + qid + "': choice requer criteria" });
+      }
+    }
+
+    const imageBase64 = imageBuffer.toString("base64");
+
+    const tsPayload = {
+      model: "jev-1.14.0",
+      state: { image: { data_base64: imageBase64, media_type: "image/png" } },
+      questions: {},
+    };
+
+    for (const [qid, q] of Object.entries(questionsJson)) {
+      const { type, instructions, criteria, levels } = q;
+      if (type === "choice") {
+        tsPayload.questions[qid] = { type: "choice", instructions, criteria };
+      } else if (type === "noul") {
+        tsPayload.questions[qid] = { type: "noul", instructions };
+      } else if (type === "box") {
+        tsPayload.questions[qid] = { type: "box", instructions };
+      } else if (type === "score") {
+        tsPayload.questions[qid] = { type: "score", instructions, levels };
+      }
+    }
+
+    const headers = {
+      "Content-Type": "application/json",
+      "Authorization": "Bearer " + apiKey,
+      ...cfg.headers,
+    };
+
+    const upstream = await fetch("https://api.typesafe.ai/v1/system_one", {
+      method: "POST",
+      headers,
+      body: JSON.stringify(tsPayload),
+    });
+
+    if (!upstream.ok) {
+      const errText = await upstream.text();
+      return sendJson(res, 502, { error: "TypeSafe HTTP " + upstream.status, detail: errText.slice(0, 500) });
+    }
+
+    const data = await upstream.json();
+
+    const result = {
+      usage: data.usage,
+      answers: {},
+    };
+
+    for (const [qid, ans] of Object.entries(data.answers || {})) {
+      if (ans.type === "choice") {
+        result.answers[qid] = {
+          type: "choice",
+          choice: ans.choice,
+          confidence: ans.confidence,
+          probabilities: ans.probabilities,
+        };
+      } else if (ans.type === "noul") {
+        result.answers[qid] = { type: "noul", noul: ans.noul };
+      } else if (ans.type === "box") {
+        result.answers[qid] = {
+          type: "box",
+          box: ans.box ? { top: ans.box.top, bottom: ans.box.bottom, left: ans.box.left, right: ans.box.right } : null,
+          confidence: ans.confidence,
+        };
+      } else if (ans.type === "score") {
+        result.answers[qid] = { type: "score", score: ans.score, confidence: ans.confidence };
+      }
+    }
+
+    return sendJson(res, 200, result);
+
+  } catch (err) {
+    return sendJson(res, 500, { error: "Erro na rota visual TypeSafe", detail: err.message });
+  }
+}
+
 // ===== Servidor HTTP Principal =====
 const server = http.createServer(async (req, res) => {
   // 1. Validação de CORS
@@ -548,6 +678,11 @@ const server = http.createServer(async (req, res) => {
   if (req.method === "GET" && path.startsWith("/llm/") && path.endsWith("/models")) {
     const providerId = path.slice("/llm/".length, -"/models".length);
     return handleProviderModels(req, res, providerId);
+  }
+
+  // 6.5. Rota Visual TypeSafe (multipart: image + questions JSON)
+  if (req.method === "POST" && path === "/llm/typesafe/visual") {
+    return handleTypesafeVisual(req, res);
   }
 
   // 7. Skills

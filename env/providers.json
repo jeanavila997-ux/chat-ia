@@ -79,6 +79,16 @@
       "baseUrl": "https://api.deepseek.com",
       "envKey": "DEEPSEEK_API_KEY",
       "models": ["deepseek-chat", "deepseek-reasoner"]
+    },
+    "typesafe": {
+      "label": "TypeSafe Jev (System One)",
+      "baseUrl": "https://api.typesafe.ai/v1",
+      "envKey": "TYPESAFE_API_KEY",
+      "models": ["jev-1.14.0", "jev-preview"],
+      "supportsImages": true,
+      "headers": {
+        "TypeSafe-Danger-Zone-Images": "true"
+      }
     }
   }
 }
